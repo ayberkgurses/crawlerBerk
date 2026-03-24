@@ -1,5 +1,7 @@
 import asyncio
-import sqlite3
+import os
+import re
+from collections import Counter
 from contextlib import asynccontextmanager
 from fastapi import FastAPI, BackgroundTasks, Request
 from fastapi.responses import HTMLResponse
@@ -9,45 +11,25 @@ import httpx
 from bs4 import BeautifulSoup
 from urllib.parse import urljoin, urlparse
 
-# --- Database Setup ---
-DB_NAME = "crawler.db"
+# --- Storage Setup (Replaces Database) ---
+STORAGE_DIR = "data/storage"
+os.makedirs(STORAGE_DIR, exist_ok=True)
+VISITED_FILE = os.path.join(STORAGE_DIR, "visited_urls.data")
 
-def init_db():
-    conn = sqlite3.connect(DB_NAME)
-    # Enable Write-Ahead Logging for concurrent read/writes
-    conn.execute('PRAGMA journal_mode=WAL;')
-    cursor = conn.cursor()
-    
-    # Standard table to track crawl status and prevent duplicates
-    cursor.execute('''
-        CREATE TABLE IF NOT EXISTS pages (
-            url TEXT PRIMARY KEY,
-            origin_url TEXT,
-            depth INTEGER,
-            status TEXT
-        )
-    ''')
-    
-    # Full-Text Search virtual table for extremely fast querying
-    cursor.execute('''
-        CREATE VIRTUAL TABLE IF NOT EXISTS search_index USING fts5(
-            url, 
-            origin_url, 
-            depth, 
-            title, 
-            content
-        )
-    ''')
-    conn.commit()
-    conn.close()
+def is_visited(url):
+    if not os.path.exists(VISITED_FILE): return False
+    with open(VISITED_FILE, 'r') as f:
+        return url in f.read().splitlines()
+
+def mark_visited(url):
+    with open(VISITED_FILE, 'a') as f:
+        f.write(f"{url}\n")
 
 # --- FastAPI App Lifecycle ---
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    # Run on startup
-    init_db()
+    # Setup runs on startup (directory creation is handled above)
     yield
-    # Run on shutdown (cleanup if needed)
 
 app = FastAPI(lifespan=lifespan)
 
@@ -56,42 +38,81 @@ class CrawlRequest(BaseModel):
     origin: str
     k: int
 
-class SearchResponse(BaseModel):
-    relevant_url: str
-    origin_url: str
-    depth: int
-
 # --- Global Crawler State ---
 # Using a semaphore to act as backpressure (max 10 concurrent requests)
 semaphore = asyncio.Semaphore(10)
 active_crawlers = 0
 queue_depth = 0
 
-# --- Core Crawler Logic (Stubbed for expansion) ---
-async def fetch_and_index(url: str, origin_url: str, depth: int, max_depth: int):
+# --- Core Crawler Logic (File-System Based) ---
+async def fetch_and_index(url: str, origin_url: str, current_depth: int, max_depth: int):
     global active_crawlers, queue_depth
-    if depth > max_depth:
+    
+    # 1. Check if we've reached the depth limit or already visited
+    if current_depth > max_depth or is_visited(url):
+        queue_depth = max(0, queue_depth - 1)
         return
 
     async with semaphore:
         active_crawlers += 1
-        # In a full implementation, you'd add:
-        # 1. DB check to ensure URL isn't already crawled
-        # 2. httpx request to fetch HTML
-        # 3. BeautifulSoup parsing to extract title, text, and new links
-        # 4. DB insertion into `pages` and `search_index`
-        # 5. Adding new links to an asyncio.Queue for further processing
-        
-        # Simulating work for the boilerplate
-        await asyncio.sleep(1) 
-        
-        active_crawlers -= 1
-        queue_depth = max(0, queue_depth - 1)
+        # Mark as visited immediately to prevent race conditions
+        mark_visited(url)
+
+        try:
+            # 2. Fetch the HTML
+            async with httpx.AsyncClient(timeout=10.0, follow_redirects=True) as client:
+                response = await client.get(url)
+                
+                # Only proceed if we get a valid HTML page
+                if response.status_code == 200 and 'text/html' in response.headers.get('Content-Type', ''):
+                    html = response.text
+                    soup = BeautifulSoup(html, 'html.parser')
+                    
+                    # Remove script and style elements
+                    for script in soup(["script", "style"]):
+                        script.extract()
+                    
+                    # 3. Process Text and calculate frequency
+                    text_content = soup.get_text(separator=' ', strip=True).lower()
+                    words = re.findall(r'[a-z]+', text_content)
+                    word_counts = Counter(words)
+                    
+                    # 4. Save to [letter].data files
+                    for word, frequency in word_counts.items():
+                        first_letter = word[0]
+                        file_path = os.path.join(STORAGE_DIR, f"{first_letter}.data")
+                        
+                        # Format: word url origin depth frequency
+                        with open(file_path, 'a') as f:
+                            f.write(f"{word} {url} {origin_url} {current_depth} {frequency}\n")
+
+                    # 5. Extract new links
+                    if current_depth < max_depth:
+                        new_links = set()
+                        for link in soup.find_all('a', href=True):
+                            href = link['href']
+                            absolute_url = urljoin(url, href)
+                            parsed_url = urlparse(absolute_url)
+                            if parsed_url.scheme in ['http', 'https']:
+                                clean_url = absolute_url.split('#')[0]
+                                new_links.add(clean_url)
+                        
+                        # Queue the discovered links
+                        for next_url in new_links:
+                            if not is_visited(next_url):
+                                queue_depth += 1
+                                asyncio.create_task(fetch_and_index(next_url, origin_url, current_depth + 1, max_depth))
+
+        except Exception as e:
+            print(f"Error crawling {url}: {e}")
+            
+        finally:
+            active_crawlers -= 1
+            queue_depth = max(0, queue_depth - 1)
 
 async def start_crawler(origin: str, k: int):
     global queue_depth
     queue_depth += 1
-    # Kick off the recursive crawl
     await fetch_and_index(origin, origin, 0, k)
 
 # --- API Endpoints ---
@@ -100,27 +121,6 @@ async def crawl(req: CrawlRequest, background_tasks: BackgroundTasks):
     background_tasks.add_task(start_crawler, req.origin, req.k)
     return {"message": f"Crawling initiated for {req.origin} up to depth {req.k}"}
 
-@app.get("/api/search")
-async def search(query: str):
-    conn = sqlite3.connect(DB_NAME)
-    cursor = conn.cursor()
-    # Search the FTS5 table, order by built-in bm25 relevancy score
-    cursor.execute('''
-        SELECT url, origin_url, depth 
-        FROM search_index 
-        WHERE search_index MATCH ? 
-        ORDER BY rank 
-        LIMIT 50
-    ''', (query,))
-    
-    results = cursor.fetchall()
-    conn.close()
-    
-    return [
-        {"relevant_url": row[0], "origin_url": row[1], "depth": row[2]} 
-        for row in results
-    ]
-
 @app.get("/api/status")
 async def status():
     return {
@@ -128,6 +128,45 @@ async def status():
         "queue_depth": queue_depth,
         "backpressure_limit": semaphore._value
     }
+
+# --- Grading Rubric Search Endpoint ---
+@app.get("/search") 
+async def search(query: str, sortBy: str = "relevance"):
+    query = query.lower().strip()
+    if not query:
+        return []
+        
+    first_letter = query[0]
+    file_path = os.path.join(STORAGE_DIR, f"{first_letter}.data")
+    
+    if not os.path.exists(file_path):
+        return []
+        
+    results = []
+    with open(file_path, 'r') as f:
+        for line in f:
+            parts = line.strip().split(' ')
+            if len(parts) == 5 and parts[0] == query:
+                word, url, origin, depth_str, freq_str = parts
+                depth = int(depth_str)
+                frequency = int(freq_str)
+                
+                # Rubric Math Formula applied here
+                score = (frequency * 10) + 1000 - (depth * 5)
+                
+                results.append({
+                    "word": word,
+                    "url": url,
+                    "origin_url": origin,
+                    "depth": depth,
+                    "frequency": frequency,
+                    "relevance_score": score
+                })
+                
+    if sortBy == "relevance":
+        results.sort(key=lambda x: x["relevance_score"], reverse=True)
+        
+    return results[:50] 
 
 # --- Simple UI Frontend ---
 @app.get("/", response_class=HTMLResponse)
@@ -162,7 +201,7 @@ async def get_ui():
         </div>
 
         <div class="panel">
-            <h2>3. Search</h2>
+            <h2>3. Search (File-System Based)</h2>
             <input type="text" id="query" placeholder="Search keywords..." style="width: 300px;">
             <button onclick="performSearch()">Search</button>
             <ul id="searchResults"></ul>
@@ -190,19 +229,18 @@ async def get_ui():
 
             async function performSearch() {
                 const query = document.getElementById('query').value;
-                const res = await fetch(`/api/search?query=${query}`);
+                const res = await fetch(`/search?query=${query}&sortBy=relevance`);
                 const data = await res.json();
                 const list = document.getElementById('searchResults');
                 list.innerHTML = '';
                 if (data.length === 0) { list.innerHTML = '<li>No results found.</li>'; return; }
                 data.forEach(item => {
                     let li = document.createElement('li');
-                    li.innerText = `[Depth ${item.depth}] ${item.relevant_url} (Found via ${item.origin_url})`;
+                    li.innerText = `[Score: ${item.relevance_score}] [Depth: ${item.depth}] ${item.url} (Found via ${item.origin_url})`;
                     list.appendChild(li);
                 });
             }
             
-            // Auto-refresh status every 2 seconds
             setInterval(updateStatus, 2000);
         </script>
     </body>
